@@ -28,6 +28,7 @@ from .config import (
     FRAMEWORK_PROBE_TIMEOUT_SEC,
     FRAMEWORK_PURGE_POLL_INTERVAL_SEC,
     FRAMEWORK_PURGE_WAIT_TIMEOUT_SEC,
+    GATEWAY_URL,
     LOG_DIR,
     MESH_PROTOCOL_VERSION,
     PORT_RANGE,
@@ -64,21 +65,38 @@ def contract(*, module: Optional[str] = None, instance: Optional[str] = None) ->
 
 def _resolve_target(modules: List[Dict[str, Any]], instance: Optional[str] = None, module: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """
-    Service Discovery & Replica Load-Balancing Hook.
-    При поиске по instance возвращает конкретную реплику.
-    При поиске по module (title или slug) балансирует вызовы между всеми живыми репликами через ReplicaOrchestratorHook.
+    Two-Tier Service Discovery & Replica Load-Balancing Hook:
+      - `instance`: находит как конкретную физическую реплику внутри `m["instances"]` (с прямым `instance_url`),
+        так и коалесцированный `instance_id` / `contract_id`.
+      - `module`: находит модуль по `title`, `contract_id` или `module_slug` и балансирует между его живыми репликами.
     """
     if instance:
-        return next((m for m in modules if m.get("instance_id") == instance), None)
+        for m in modules:
+            for phys in m.get("instances") or []:
+                if isinstance(phys, dict) and phys.get("instance_id") == instance:
+                    resolved = dict(m)
+                    resolved["instance_id"] = phys["instance_id"]
+                    resolved["base_url"] = phys.get("instance_url") or phys.get("base_url") or m.get("base_url")
+                    return resolved
+            if m.get("instance_id") == instance or m.get("contract_id") == instance:
+                return m
+        return None
 
     if module:
         target_slug = slugify_module_name(module)
-        matched = [
-            (m.get("instance_id", str(idx)), m)
-            for idx, m in enumerate(modules)
-            if m.get("title") == module
-            or (m.get("module_slug") or slugify_module_name(m.get("title", ""))) == target_slug
-        ]
+        matched: List[tuple[str, Dict[str, Any]]] = []
+        for idx, m in enumerate(modules):
+            m_slug = m.get("module_slug") or slugify_module_name(m.get("title", ""))
+            if m.get("title") == module or m.get("contract_id") == module or m_slug == target_slug:
+                phys_list = [p for p in (m.get("instances") or []) if isinstance(p, dict)]
+                if phys_list and m.get("base_url") == phys_list[0].get("instance_url"):
+                    for phys in phys_list:
+                        cand = dict(m)
+                        cand["instance_id"] = phys.get("instance_id", m.get("instance_id", str(idx)))
+                        cand["base_url"] = phys.get("instance_url") or m.get("base_url")
+                        matched.append((cand["instance_id"], cand))
+                else:
+                    matched.append((m.get("instance_id", str(idx)), m))
         if not matched:
             return None
         _, chosen = _client_hook.select_replica(matched, key=f"sdk:{target_slug}")
@@ -277,6 +295,14 @@ console = Console()
 
 async def fetch_global_contract():
     headers = {"X-Mesh-Version": MESH_PROTOCOL_VERSION, API_KEY_HEADER_NAME: SECRET_TOKEN}
+    if GATEWAY_URL:
+        try:
+            async with httpx.AsyncClient(timeout=FRAMEWORK_OPENAPI_TIMEOUT_SEC) as client:
+                r = await client.get(f"{GATEWAY_URL}/openapi", headers=headers)
+                if r.status_code == 200:
+                    return GATEWAY_URL, r.json()
+        except Exception:
+            pass
     candidate_bases = list(SEED_PEERS) + [
         f"http://{DISCOVERY_HOST}:{port}"
         for port in range(PORT_RANGE[0], PORT_RANGE[1])

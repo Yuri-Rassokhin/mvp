@@ -1,8 +1,17 @@
 import random
 import uuid
-from faker import Faker
-
-fake = Faker()
+try:
+    from faker import Faker
+    fake = Faker()
+except ImportError:
+    class _FallbackFaker:
+        def company_email(self) -> str:
+            return "mock@example.org"
+        def paragraph(self, nb_sentences: int = 2) -> str:
+            return " ".join(["Mock generated sentence."] * max(1, nb_sentences))
+        def word(self) -> str:
+            return "mock"
+    fake = _FallbackFaker()
 
 def generate_mock_from_schema(schema: dict, all_schemas: dict) -> any:
     """Рекурсивно генерирует фейковые данные на основе OpenAPI схемы."""

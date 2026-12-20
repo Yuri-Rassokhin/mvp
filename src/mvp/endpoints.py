@@ -1,126 +1,129 @@
 import ast
-import asyncio
-from rich.console import Console
-import os
-from platform import node
-import sys
-import inspect
+import contextvars
+import importlib.machinery
 import importlib.util
-from fastapi import FastAPI, Response
+import inspect
+import marshal
+import os
+from pathlib import Path
+import sys
+import types
+from typing import Any, Dict, get_type_hints
+
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import create_model
-import yaml
-from fastapi.middleware.cors import CORSMiddleware
-import json
-from pathlib import Path
-import socket
-import uvicorn
-import types
-from typing import get_type_hints, Any
+from rich.console import Console
 
 from . import ast_processor
 from .config import CONSOLE_WIDTH, DEFAULT_EXCLUDED_DIRS, EXCLUDE_FILE
 
+CURRENT_REQUEST_HEADERS: contextvars.ContextVar[Dict[str, str]] = contextvars.ContextVar(
+    "mvp_current_request_headers", default={}
+)
 
-# Read config with excluded subdirectories such as venv, etc
+
+def get_current_request_headers() -> Dict[str, str]:
+    """Возвращает HTTP-заголовки текущего запроса в нижнем регистре внутри эндпоинта модуля."""
+    return CURRENT_REQUEST_HEADERS.get() or {}
+
+
 def get_excluded_dirs() -> set:
-    """
-    Читает список игнорируемых директорий из EXCLUDE_FILE (~/.mvp/exclude по умолчанию).
-    Возвращает множество (set) названий папок.
-    """
-    # Базовые исключения, которые спасут от сканирования тяжелых папок по умолчанию
     excludes = set(DEFAULT_EXCLUDED_DIRS)
-
     exclude_file = EXCLUDE_FILE
     if exclude_file.exists():
-        with open(exclude_file, "r") as f:
+        with open(exclude_file, "r", encoding="utf-8") as f:
             for line in f:
                 cleaned = line.strip()
                 if cleaned and not cleaned.startswith("#"):
                     excludes.add(cleaned.strip("/"))
-
     return excludes
 
-# Return list of files with endpoint functions
+
+def _code_defines_func(code_obj: types.CodeType, allowed_funcs: set) -> bool:
+    for const in code_obj.co_consts:
+        if isinstance(const, types.CodeType) and const.co_name in allowed_funcs:
+            return True
+    if any(name in allowed_funcs for name in code_obj.co_names):
+        return True
+    return False
+
+
 def find_candidate_files(component_dir, allowed_funcs):
     excludes = get_excluded_dirs()
     candidates = []
 
     for root, dirs, files in os.walk(component_dir):
-        # Отсекаем ненужные папки, чтобы os.walk в них даже не заходил
         dirs[:] = [d for d in dirs if d not in excludes]
+        file_set = set(files)
 
-        for filename in files:
+        for filename in sorted(files):
             if filename.endswith(".py"):
                 path = os.path.join(root, filename)
                 try:
-                    with open(path, "r") as f:
+                    with open(path, "r", encoding="utf-8") as f:
                         tree = ast.parse(f.read(), filename=path)
                         for node in ast.walk(tree):
-                            if isinstance(node, ast.FunctionDef) and node.name in allowed_funcs:
+                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in allowed_funcs:
                                 candidates.append(path)
                                 break
                 except Exception as e:
                     print(f"ERROR: Failed to parse {path}: {e}")
+            elif filename.endswith(".pyc") and (filename[:-1] not in file_set):
+                path = os.path.join(root, filename)
+                try:
+                    with open(path, "rb") as f:
+                        raw = f.read()
+                    code_obj = marshal.loads(raw[16:])
+                    if isinstance(code_obj, types.CodeType) and _code_defines_func(code_obj, allowed_funcs):
+                        candidates.append(path)
+                except Exception as e:
+                    print(f"ERROR: Failed to inspect bytecode {path}: {e}")
 
     return candidates
 
-def load_module_from_ast(filepath, module_name, tree):
-    # Компилируем AST в байт-код
-    code_obj = compile(tree, filename=filepath, mode='exec')
 
-    # Создаем объект модуля
+def load_module_from_ast(filepath, module_name, tree):
+    code_obj = compile(tree, filename=filepath, mode="exec")
     module = types.ModuleType(module_name)
     module.__file__ = str(filepath)
     module.__name__ = module_name
-
-    # Регистрируем в sys.modules, чтобы импорты работали
     sys.modules[module_name] = module
-
-    # Выполняем код в пространстве имен модуля
     exec(code_obj, module.__dict__)
     return module
+
 
 def process_and_load_module(filepath, component_root):
     file_dir = str(Path(filepath).parent.resolve())
 
-    # === ИДЕАЛЬНАЯ НАСТРОЙКА ПУТЕЙ ИМПОРТА (PRO EXTENDED) ===
-    # 1. Аккуратно удаляем старые записи, если они есть, чтобы обновить приоритеты
     if component_root in sys.path:
         sys.path.remove(component_root)
     if file_dir in sys.path:
         sys.path.remove(file_dir)
 
-    # 2. Выстраиваем железобетонный порядок поиска:
-    # Приоритет 2 (sys.path[1]): Корень репозитория (Project Root)
-    # Это позволит находить абсолютные пути: from src.config import CACHE_TTL
     sys.path.insert(0, component_root)
-
-    # Приоритет 1 (sys.path[0]): Директория самого файла
-    # Это позволит находить соседние файлы: from cluster_naming import cluster_naming
     sys.path.insert(0, file_dir)
 
-    # 1. Читаем файл
-    with open(filepath, "r") as f:
-        source = f.read()
-
-    # 2. Parse
-    tree = ast.parse(source, filename=filepath)
-
-    # 3. Security check
-    check_ast_safe(tree, filepath)
-
-    # 4. Modify AST
-    tree = ast_processor.process_tree(tree, filepath)
-
-    # 5. Unique module name
-    rel_path = Path(filepath).relative_to(component_root)
+    rel_path = Path(filepath).resolve().relative_to(Path(component_root).resolve())
     module_name = "dynamic." + ".".join(rel_path.with_suffix("").parts)
 
-    # 6. Load
+    if str(filepath).endswith(".pyc"):
+        loader = importlib.machinery.SourcelessFileLoader(module_name, str(filepath))
+        spec = importlib.util.spec_from_loader(module_name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        loader.exec_module(module)
+        return module
+
+    with open(filepath, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    tree = ast.parse(source, filename=filepath)
+    check_ast_safe(tree, filepath)
+    tree = ast_processor.process_tree(tree, filepath)
     return load_module_from_ast(filepath, module_name, tree)
 
-# Вспомогательная проверка AST (без чтения файла)
+
 def check_ast_safe(tree, filepath):
     console = Console(force_terminal=True, width=CONSOLE_WIDTH)
     for node in tree.body:
@@ -135,12 +138,58 @@ def check_ast_safe(tree, filepath):
             console.print(f"\n[yellow][italic]{offending_code}[/italic][/yellow]\n")
         except Exception:
             console.print(f"[yellow]WARN: Unsafe global code in {filepath}: {node}[/yellow]")
-        console.print(f"[yellow]WARN: Only imports, function definitions, and simple constant assignments are safe at the global level[/yellow]")
+        console.print("[yellow]WARN: Only imports, function definitions, and simple constant assignments are safe at the global level[/yellow]")
         return False
     return True
 
-# Измененная сигнатура: принимаем endpoints_config (dict) вместо allowed_funcs (set)
+
+def _collect_operation_openapi_extra(ep_config: Any, func: Any, original_func: Any) -> Dict[str, Any]:
+    """
+    Собирает стандартные OpenAPI 3.0 Specification Extensions (`x-*`) для операции:
+      1. Шорткат `visual` из YAML-манифеста (`x-visual-type`, `x-visual-title`, `x-visual-comment`).
+      2. Любые ключи `x-*` и словарь `openapi_extra` из конфигурации эндпоинта в YAML-манифесте.
+      3. Любые ключи из атрибута `__openapi_extra__`, навешенного декораторами на Python-функцию.
+    """
+    extra: Dict[str, Any] = {}
+    if isinstance(ep_config, dict):
+        vis = ep_config.get("visual")
+        if isinstance(vis, dict):
+            if vis.get("type") is not None:
+                extra["x-visual-type"] = vis.get("type")
+            if vis.get("title") is not None:
+                extra["x-visual-title"] = vis.get("title")
+            if vis.get("comment") is not None:
+                extra["x-visual-comment"] = vis.get("comment")
+        nested_extra = ep_config.get("openapi_extra")
+        if isinstance(nested_extra, dict):
+            for k, v in nested_extra.items():
+                if isinstance(k, str) and (k.startswith("x-") or k in ("summary", "description", "tags", "deprecated")):
+                    extra[k] = v
+        for k, v in ep_config.items():
+            if isinstance(k, str) and k.startswith("x-"):
+                extra[k] = v
+
+    for fn_obj in (original_func, func):
+        fn_extra = getattr(fn_obj, "__openapi_extra__", None)
+        if isinstance(fn_extra, dict):
+            for k, v in fn_extra.items():
+                if isinstance(k, str) and (k.startswith("x-") or k in ("summary", "description", "tags", "deprecated")):
+                    extra[k] = v
+    return extra
+
+
 def scan_and_import_endpoints(component_dir: str, endpoints_config: dict, start_funcs: list, app: FastAPI, component_root: str):
+    @app.middleware("http")
+    async def _capture_headers_middleware(request: Request, call_next):
+        hdr_map = {k.lower(): v for k, v in request.headers.items()}
+        if request.client and request.client.host and "x-client-ip" not in hdr_map:
+            hdr_map["x-client-ip"] = request.client.host
+        tok = CURRENT_REQUEST_HEADERS.set(hdr_map)
+        try:
+            return await call_next(request)
+        finally:
+            CURRENT_REQUEST_HEADERS.reset(tok)
+
     allowed_funcs = set(endpoints_config.keys())
     candidate_files = find_candidate_files(component_dir, allowed_funcs)
     modules = []
@@ -168,10 +217,6 @@ def scan_and_import_endpoints(component_dir: str, endpoints_config: dict, start_
         for name, func in inspect.getmembers(module, inspect.isfunction):
             if name in allowed_funcs:
                 original_func = inspect.unwrap(func)
-
-                # --- ИСТИННОЕ ИЗВЛЕЧЕНИЕ ТИПОВ ---
-                # Используем globalns=module.__dict__, чтобы typing смог развернуть ForwardRef
-                # и найти Pydantic-модели, определенные в динамическом модуле.
                 try:
                     hints = get_type_hints(original_func, globalns=module.__dict__)
                 except Exception as e:
@@ -179,52 +224,41 @@ def scan_and_import_endpoints(component_dir: str, endpoints_config: dict, start_
                     hints = {}
 
                 sig = inspect.signature(original_func)
-
                 fields = {}
                 for param_name, param in sig.parameters.items():
                     ann = hints.get(param_name, Any)
                     default_val = param.default if param.default != inspect._empty else ...
                     fields[param_name] = (ann, default_val)
                 Model = create_model(f"{name.title()}Input", **fields)
-
-                # Вытаскиваем готовый Pydantic класс прямо из распарсенных подсказок!
                 response_model = hints.get("return", None)
 
-                def make_endpoint(target_func, resp_model, ep_name, docstring):
-                    async def endpoint_handler(data: Model):
-                        payload_dict = data.model_dump() if hasattr(data, 'model_dump') else data.dict()
-
+                def make_endpoint(target_func, resp_model, ep_name, docstring, req_model=Model):
+                    async def endpoint_handler(data: req_model):
+                        payload_dict = data.model_dump() if hasattr(data, "model_dump") else data.dict()
                         if inspect.iscoroutinefunction(target_func):
                             return await target_func(**payload_dict)
                         return await run_in_threadpool(target_func, **payload_dict)
 
-                    # Физически подменяем аннотации для FastAPI!
-                    endpoint_handler.__annotations__ = {'data': Model}
+                    endpoint_handler.__annotations__ = {"data": req_model}
                     if resp_model:
-                        endpoint_handler.__annotations__['return'] = resp_model
-
-                    # Маскируем хендлер под оригинальную функцию
+                        endpoint_handler.__annotations__["return"] = resp_model
                     endpoint_handler.__name__ = ep_name
                     endpoint_handler.__doc__ = docstring
-
                     return endpoint_handler
 
                 ep_config = endpoints_config.get(name, {})
-                openapi_extra = {}
-                if "visual" in ep_config:
-                    openapi_extra["x-visual-type"] = ep_config["visual"].get("type")
-                    openapi_extra["x-visual-title"] = ep_config["visual"].get("title")
-                    openapi_extra["x-visual-comment"] = ep_config["visual"].get("comment")
+                openapi_extra = _collect_operation_openapi_extra(ep_config, func, original_func)
 
                 app.post(
                     f"/{name}",
                     name=name,
                     response_model=response_model,
-                    openapi_extra=openapi_extra if openapi_extra else None
+                    openapi_extra=openapi_extra if openapi_extra else None,
                 )(make_endpoint(func, response_model, name, original_func.__doc__))
 
                 activated_funcs.add(name)
-                print(f"INFO: Endpoint /{name} activated from {filepath} (visibility: {ep_config.get('visibility', 'public')})")
+                vis_mode = ep_config.get("visibility", "public") if isinstance(ep_config, dict) else "public"
+                print(f"INFO: Endpoint /{name} activated from {filepath} (visibility: {vis_mode})")
 
     missing_funcs = allowed_funcs - activated_funcs
     for func_name in missing_funcs:

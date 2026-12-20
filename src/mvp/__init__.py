@@ -1,5 +1,7 @@
 from . import config
 from . import hooks
+from .bytecode_compiler import compile_tree_to_bytecode
+from .endpoints import get_current_request_headers
 from .hooks import (
     CloudNoOpHook,
     CompositeOrchestratorHook,
@@ -18,12 +20,17 @@ from .framework import (
     contract,
     syslog,
     switch,
-    app
+    app,
 )
 
+__version__ = "0.2.0"
+
 __all__ = [
+    "__version__",
     "config",
     "hooks",
+    "compile_tree_to_bytecode",
+    "get_current_request_headers",
     "ReplicaOrchestratorHook",
     "InstanceLifecycleMeta",
     "LoadTracker",
@@ -39,5 +46,5 @@ __all__ = [
     "contract",
     "syslog",
     "switch",
-    "app"
+    "app",
 ]

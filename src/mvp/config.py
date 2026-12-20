@@ -53,9 +53,19 @@ GATEWAY_BIND_HOST: str = os.environ.get("MVP_GATEWAY_BIND_HOST", "0.0.0.0")
 WORKER_BIND_HOST: str = os.environ.get("MVP_WORKER_BIND_HOST", "127.0.0.1")
 ADVERTISE_HOST: str = os.environ.get("MVP_ADVERTISE_HOST", "127.0.0.1")
 DISCOVERY_HOST: str = os.environ.get("MVP_DISCOVERY_HOST", ADVERTISE_HOST)
-SEED_PEERS: List[str] = [
-    peer.rstrip("/") for peer in _env_list("MVP_SEED_PEERS", [])
-]
+_raw_seed_peers = _env_list("MVP_SEED_PEERS", []) + _env_list("MVP_SEED_URLS", [])
+SEED_PEERS: List[str] = list(dict.fromkeys(peer.rstrip("/") for peer in _raw_seed_peers if peer.strip()))
+SEED_URLS: List[str] = SEED_PEERS
+ADVERTISE_URL: Optional[str] = (
+    os.environ.get("MVP_ADVERTISE_URL", "").strip().rstrip("/") or None
+)
+GATEWAY_URL: Optional[str] = (
+    os.environ.get("MVP_GATEWAY_URL", "").strip().rstrip("/") or None
+)
+FIXED_PORT: Optional[int] = (
+    int(os.environ["MVP_PORT"]) if os.environ.get("MVP_PORT", "").strip().isdigit() else None
+)
+SINGLE_TIER: bool = _env_bool("MVP_SINGLE_TIER", False)
 
 PORT_RANGE_START: int = int(os.environ.get("MVP_PORT_RANGE_START", "8500"))
 PORT_RANGE_END: int = int(os.environ.get("MVP_PORT_RANGE_END", "8999"))
@@ -171,7 +181,7 @@ GOSSIP_BOOTSTRAP_TIMEOUT_SEC: float = float(
     os.environ.get("MVP_GOSSIP_BOOTSTRAP_TIMEOUT_SEC", "2.0")
 )
 GOSSIP_TOMBSTONE_TTL_SEC: float = float(
-    os.environ.get("MVP_GOSSIP_TOMBSTONE_TTL_SEC", "60.0")
+    os.environ.get("MVP_GOSSIP_TOMBSTONE_TTL_SEC", "120.0")
 )
 GOSSIP_FIRE_FORGET_TIMEOUT_SEC: float = float(
     os.environ.get("MVP_GOSSIP_FIRE_FORGET_TIMEOUT_SEC", "1.0")
@@ -229,7 +239,7 @@ FRAMEWORK_PURGE_POLL_INTERVAL_SEC: float = float(
 #   "on_conflict" -> /{endpoint} для уникальных имен, /{module_slug}/{endpoint} при дубликатах
 #   "none"        -> /{endpoint} без префикса пути (только префиксация operationId и схем)
 INTEGRATION_NAMESPACE_MODE: str = (
-    os.environ.get("MVP_INTEGRATION_NAMESPACE_MODE", "always").strip().lower()
+    os.environ.get("MVP_INTEGRATION_NAMESPACE_MODE", "on_conflict").strip().lower()
 )
 
 # Заголовок явного указания целевого модуля при вызове короткого пути /{endpoint}
@@ -271,6 +281,7 @@ UPSTREAM_RELOAD_CMD: Optional[str] = (
 
 # Настройки телеметрии нагрузки, проб готовности и Graceful Drain (KEDA / Prometheus / ALB)
 PROBE_AUTH_REQUIRED: bool = _env_bool("MVP_PROBE_AUTH_REQUIRED", False)
+LOAD_AUTH_REQUIRED: bool = _env_bool("MVP_LOAD_AUTH_REQUIRED", PROBE_AUTH_REQUIRED)
 METRICS_AUTH_REQUIRED: bool = _env_bool("MVP_METRICS_AUTH_REQUIRED", True)
 METRICS_WINDOW_SEC: float = float(os.environ.get("MVP_METRICS_WINDOW_SEC", "60.0"))
 DRAIN_TIMEOUT_SEC: float = float(os.environ.get("MVP_DRAIN_TIMEOUT_SEC", "10.0"))
