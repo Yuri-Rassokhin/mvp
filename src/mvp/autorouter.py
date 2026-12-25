@@ -13,7 +13,7 @@ import socket
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, Security
 from fastapi.middleware.cors import CORSMiddleware
@@ -90,7 +90,93 @@ def get_repo_root(path: Path) -> Path:
     return path.parent.parent.parent.resolve()
 
 
-def _compute_contract_id(manifest_obj: dict, title: str, public_ep_names: set[str]) -> str:
+def _normalize_visibility(raw_val: Any, default: str = "public") -> str:
+    """Нормализует видимость модуля или эндпоинта к 'public' либо 'private'."""
+    if raw_val is None:
+        return default
+    val = str(raw_val).strip().lower()
+    if val == "private":
+        return "private"
+    if val == "public":
+        return "public"
+    return default
+
+
+def _is_private_contract_module(contract: Optional[Dict[str, Any]]) -> bool:
+    """Проверяет, объявлен ли модуль приватным (visibility: private)."""
+    if not isinstance(contract, dict):
+        return False
+    info = contract.get("info") or {}
+    return _normalize_visibility(info.get("x-mvp-visibility"), default="public") == "private"
+
+
+def _collect_referenced_schemas(node: Any, all_schemas: Dict[str, Any]) -> Set[str]:
+    """Транзитивно находит все схемы `#/components/schemas/<Name>`, на которые ссылается дерево операций."""
+    discovered: Set[str] = set()
+    stack: List[Any] = [node]
+    while stack:
+        curr = stack.pop()
+        if isinstance(curr, dict):
+            ref = curr.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/components/schemas/"):
+                schema_name = ref.split("/")[-1]
+                if schema_name and schema_name not in discovered:
+                    discovered.add(schema_name)
+                    if schema_name in all_schemas:
+                        stack.append(all_schemas[schema_name])
+            for v in curr.values():
+                if isinstance(v, (dict, list)):
+                    stack.append(v)
+        elif isinstance(curr, list):
+            for item in curr:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return discovered
+
+
+def _extract_public_paths_and_schemas(contract: Optional[Dict[str, Any]]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Возвращает только публичные пути и достижимые из них схемы OpenAPI.
+    Если модуль объявлен с `visibility: private`, возвращает пустые словари (0 утечек наружу).
+    """
+    if not isinstance(contract, dict) or _is_private_contract_module(contract):
+        return {}, {}
+
+    raw_paths = contract.get("paths") or {}
+    public_paths: Dict[str, Any] = {}
+    had_private_ops = False
+
+    for path_key, path_item in raw_paths.items():
+        if not isinstance(path_item, dict):
+            continue
+        kept_methods: Dict[str, Any] = {}
+        for method, op in path_item.items():
+            if not isinstance(op, dict):
+                kept_methods[method] = copy.deepcopy(op)
+                continue
+            op_vis = _normalize_visibility(op.get("x-mvp-visibility"), default="public")
+            if op_vis == "private":
+                had_private_ops = True
+                continue
+            cleaned_op = copy.deepcopy(op)
+            cleaned_op.pop("x-mvp-visibility", None)
+            kept_methods[method] = cleaned_op
+        if any(isinstance(v, dict) for v in kept_methods.values()):
+            public_paths[path_key] = kept_methods
+
+    if not public_paths:
+        return {}, {}
+
+    all_schemas = copy.deepcopy(((contract.get("components") or {}).get("schemas")) or {})
+    if not had_private_ops:
+        return public_paths, all_schemas
+
+    needed = _collect_referenced_schemas(public_paths, all_schemas)
+    filtered_schemas = {s_name: s_def for s_name, s_def in all_schemas.items() if s_name in needed}
+    return public_paths, filtered_schemas
+
+
+def _compute_contract_id(manifest_obj: dict, title: str, ep_names_for_hash: set[str]) -> str:
     explicit_env = os.environ.get("MVP_CONTRACT_ID", "").strip()
     if explicit_env:
         return explicit_env
@@ -98,7 +184,7 @@ def _compute_contract_id(manifest_obj: dict, title: str, public_ep_names: set[st
     if explicit_manifest:
         return explicit_manifest
     slug = slugify_module_name(title)
-    ep_sig = ",".join(sorted(public_ep_names))
+    ep_sig = ",".join(sorted(ep_names_for_hash))
     short_hash = hashlib.sha256(f"{title}::{ep_sig}".encode("utf-8")).hexdigest()[:6]
     return f"{slug}-{short_hash}"
 
@@ -175,6 +261,7 @@ def build_deduplicated_integration_openapi(
 ) -> Dict[str, Any]:
     """
     Собирает строгий внешний OpenAPI 3.0.3 контракт (/integration):
+      - Исключает модули и эндпоинты с `visibility: private` (включая их внутренние схемы).
       - Дедуплицирует реплики одного модуля (contract_id / module_slug).
       - Устраняет коллизии имен схем и путей, полностью сохраняя все кастомные расширения `x-*`.
     """
@@ -202,36 +289,38 @@ def build_deduplicated_integration_openapi(
         "components": {"schemas": {}},
     }
 
-    representatives: Dict[str, Tuple[str, str, InstanceState, int]] = {}
+    representatives: Dict[str, Tuple[str, str, InstanceState, Dict[str, Any], Dict[str, Any], int]] = {}
     for _, state in registry.items():
         if getattr(state, "status", "active") == "dead" or not state.contract:
             continue
+        pub_paths, pub_schemas = _extract_public_paths_and_schemas(state.contract)
+        if not pub_paths:
+            continue
+
         info = state.contract.get("info", {})
         mod_title = info.get("title", "Unknown Module")
         cid = _resolve_state_contract_id(state)
         mod_slug = info.get("x-module-slug") or slugify_module_name(cid or mod_title)
 
         if cid not in representatives:
-            representatives[cid] = (mod_title, mod_slug, state, 1)
+            representatives[cid] = (mod_title, mod_slug, state, pub_paths, pub_schemas, 1)
         else:
-            prev_title, prev_slug, prev_state, prev_count = representatives[cid]
-            prev_paths_len = len(prev_state.contract.get("paths", {}))
-            curr_paths_len = len(state.contract.get("paths", {}))
-            if (curr_paths_len, state.heartbeat) > (prev_paths_len, prev_state.heartbeat):
-                representatives[cid] = (mod_title, mod_slug, state, prev_count + 1)
+            prev_title, prev_slug, prev_state, prev_paths, prev_schemas, prev_count = representatives[cid]
+            if (len(pub_paths), state.heartbeat) > (len(prev_paths), prev_state.heartbeat):
+                representatives[cid] = (mod_title, mod_slug, state, pub_paths, pub_schemas, prev_count + 1)
             else:
-                representatives[cid] = (prev_title, prev_slug, prev_state, prev_count + 1)
+                representatives[cid] = (prev_title, prev_slug, prev_state, prev_paths, prev_schemas, prev_count + 1)
 
     raw_path_counts: Dict[str, int] = {}
     raw_schema_counts: Dict[str, int] = {}
-    for _, (_, _, rep_state, _) in representatives.items():
-        for p_key in rep_state.contract.get("paths", {}).keys():
+    for _, (_, _, _, rep_paths, rep_schemas, _) in representatives.items():
+        for p_key in rep_paths.keys():
             raw_path_counts[p_key] = raw_path_counts.get(p_key, 0) + 1
-        for s_name in rep_state.contract.get("components", {}).get("schemas", {}).keys():
+        for s_name in rep_schemas.keys():
             raw_schema_counts[s_name] = raw_schema_counts.get(s_name, 0) + 1
 
     for cid in sorted(representatives.keys()):
-        mod_title, mod_slug, rep_state, _ = representatives[cid]
+        mod_title, mod_slug, rep_state, mod_paths, mod_schemas, _ = representatives[cid]
         contract = rep_state.contract
         mod_info = contract.get("info", {})
         pascal_prefix = pascalize_slug(mod_slug)
@@ -244,11 +333,10 @@ def build_deduplicated_integration_openapi(
             "x-module-slug": mod_slug,
         }
         for k, v in mod_info.items():
-            if isinstance(k, str) and k.startswith("x-") and k not in tag_entry:
+            if isinstance(k, str) and k.startswith("x-") and k != "x-mvp-visibility" and k not in tag_entry:
                 tag_entry[k] = copy.deepcopy(v)
         global_schema["tags"].append(tag_entry)
 
-        mod_schemas = contract.get("components", {}).get("schemas", {})
         schema_rename_map: Dict[str, str] = {}
         for s_name in mod_schemas.keys():
             if namespace_mode == "always" or raw_schema_counts.get(s_name, 0) > 1:
@@ -272,7 +360,7 @@ def build_deduplicated_integration_openapi(
             else None
         )
 
-        for path_key, path_item in contract.get("paths", {}).items():
+        for path_key, path_item in mod_paths.items():
             clean_ep = path_key.lstrip("/")
             use_ns = (
                 namespace_mode == "always"
@@ -298,6 +386,127 @@ def build_deduplicated_integration_openapi(
             global_schema["paths"][exposed_path] = rewritten_item
 
     return global_schema
+
+
+def build_coalesced_manager_openapi(
+    registry: Dict[str, InstanceState],
+    local_instance_id: Optional[str] = None,
+    local_inflight: int = 0,
+    include_private: bool = False,
+) -> Dict[str, Any]:
+    """
+    Собирает коалесцированный контракт `/openapi` для UI-менеджера (по умолчанию `include_private=False` —
+    только публичные модули и эндпоинты) и для внутреннего mesh SDK (`include_private=True` — включая
+    модули и эндпоинты с `visibility: private` и их реплики `instances[]`).
+    """
+    global_schema: Dict[str, Any] = {
+        "title": MANAGER_OPENAPI_TITLE,
+        "modules": [],
+        "components": {"schemas": {}},
+    }
+    grouped: Dict[str, Dict[str, Any]] = {}
+
+    for i_id, state in registry.items():
+        if getattr(state, "status", "active") == "dead" or not state.contract:
+            continue
+
+        mod_vis = "private" if _is_private_contract_module(state.contract) else "public"
+        if include_private:
+            state_paths = copy.deepcopy(state.contract.get("paths") or {})
+            state_schemas = copy.deepcopy(((state.contract.get("components") or {}).get("schemas")) or {})
+        else:
+            if mod_vis == "private":
+                continue
+            state_paths, state_schemas = _extract_public_paths_and_schemas(state.contract)
+            if not state_paths:
+                continue
+
+        cid = _resolve_state_contract_id(state)
+        info = state.contract.get("info", {})
+        mod_slug = info.get("x-module-slug") or slugify_module_name(info.get("title", "Unknown Module"))
+        inst_load = (
+            max(0, int(local_inflight))
+            if (local_instance_id and i_id == local_instance_id)
+            else max(0, int(getattr(state, "active_requests", 0) or 0))
+        )
+        phys_url = (getattr(state, "instance_url", "") or state.base_url).rstrip("/")
+        svc_url = state.base_url.rstrip("/")
+
+        inst_descriptor = {
+            "instance_id": i_id,
+            "instance_url": phys_url,
+            "base_url": svc_url,
+            "active_requests": inst_load,
+            "heartbeat": state.heartbeat,
+            "active_tier": info.get("x-active-tier", DEFAULT_TIER),
+            "status": getattr(state, "status", "active"),
+        }
+
+        if cid not in grouped:
+            mod_extensions = {
+                k: copy.deepcopy(v)
+                for k, v in info.items()
+                if isinstance(k, str) and k.startswith("x-") and (include_private or k != "x-mvp-visibility")
+            }
+            grouped[cid] = {
+                "instance_id": cid,
+                "contract_id": cid,
+                "module_slug": mod_slug,
+                "visibility": mod_vis,
+                "title": info.get("title", "Unknown Module"),
+                "subtitle": info.get("description", ""),
+                "contract_path": info.get("x-contract-path", ""),
+                "active_tier": info.get("x-active-tier", DEFAULT_TIER),
+                "base_url": svc_url,
+                "replica_count": 0,
+                "active_requests": 0,
+                "instances": [],
+                "openapi_extensions": mod_extensions,
+                "endpoints": copy.deepcopy(state_paths),
+            }
+            for ext_k, ext_v in mod_extensions.items():
+                if ext_k not in grouped[cid]:
+                    grouped[cid][ext_k] = copy.deepcopy(ext_v)
+
+        entry = grouped[cid]
+        entry["instances"].append(inst_descriptor)
+        entry["replica_count"] = len(entry["instances"])
+        entry["active_requests"] += inst_load
+
+        for p_k, p_v in state_paths.items():
+            if p_k not in entry["endpoints"]:
+                entry["endpoints"][p_k] = copy.deepcopy(p_v)
+
+        if entry["base_url"] == entry["instances"][0]["instance_url"] and len(entry["instances"]) > 1:
+            least_loaded = min(entry["instances"], key=lambda x: (x["active_requests"], x["instance_id"]))
+            entry["base_url"] = least_loaded["instance_url"]
+
+        for schema_name, schema_def in state_schemas.items():
+            global_schema["components"]["schemas"][schema_name] = copy.deepcopy(schema_def)
+
+    for cid in sorted(grouped.keys(), key=lambda k: grouped[k]["title"]):
+        grouped[cid]["instances"].sort(key=lambda x: x["instance_id"])
+        global_schema["modules"].append(grouped[cid])
+
+    return global_schema
+
+
+def _state_allows_endpoint(state: InstanceState, ep_name: str, allow_private: bool) -> bool:
+    """Проверяет, разрешен ли вызов эндпоинта на узле mesh с учетом флага allow_private."""
+    if not state.contract:
+        return False
+    paths = state.contract.get("paths") or {}
+    path_item = paths.get(f"/{ep_name}")
+    if not isinstance(path_item, dict):
+        return False
+    if allow_private:
+        return True
+    if _is_private_contract_module(state.contract):
+        return False
+    return any(
+        isinstance(op, dict) and _normalize_visibility(op.get("x-mvp-visibility"), default="public") == "public"
+        for op in path_item.values()
+    )
 
 
 def _run_autorouter_entrypoint() -> None:
@@ -346,6 +555,7 @@ def _run_autorouter_entrypoint() -> None:
     component_title = manifest.get("title", manifest.get("name", DEFAULT_COMPONENT_NAME))
     component_slug = manifest.get("slug") or slugify_module_name(component_title)
     component_subtitle = manifest.get("subtitle", manifest.get("description", ""))
+    module_visibility = _normalize_visibility(manifest.get("visibility"), default="public")
     manifest_x_extensions = _extract_manifest_x_extensions(manifest)
     start_funcs = manifest.get("start", [])
 
@@ -364,16 +574,33 @@ def _run_autorouter_entrypoint() -> None:
 
     cors_origins = manifest.get("cors_origins", CORS_ORIGINS)
     raw_endpoints = manifest.get("endpoints", {})
-    endpoints_config = (
-        {ep: {"visibility": "public"} for ep in raw_endpoints}
-        if isinstance(raw_endpoints, list)
-        else raw_endpoints
-    )
-    public_funcs = {
-        name for name, cfg in endpoints_config.items()
-        if (cfg.get("visibility", "public") if isinstance(cfg, dict) else "public") == "public"
+    if isinstance(raw_endpoints, list):
+        endpoints_config = {ep: {"visibility": module_visibility} for ep in raw_endpoints}
+    elif isinstance(raw_endpoints, dict):
+        endpoints_config = {}
+        for ep_name, ep_cfg in raw_endpoints.items():
+            cfg_copy = dict(ep_cfg) if isinstance(ep_cfg, dict) else {}
+            eff_vis = (
+                "private"
+                if module_visibility == "private"
+                else _normalize_visibility(cfg_copy.get("visibility"), default="public")
+            )
+            cfg_copy["visibility"] = eff_vis
+            endpoints_config[ep_name] = cfg_copy
+    else:
+        endpoints_config = {}
+
+    endpoint_visibilities: Dict[str, str] = {
+        ep_name: (
+            "private"
+            if module_visibility == "private"
+            else _normalize_visibility(cfg.get("visibility") if isinstance(cfg, dict) else None, default="public")
+        )
+        for ep_name, cfg in endpoints_config.items()
     }
-    local_contract_id = _compute_contract_id(manifest, component_title, public_funcs)
+    public_funcs = {name for name, vis in endpoint_visibilities.items() if vis == "public"}
+    all_funcs = set(endpoints_config.keys())
+    local_contract_id = _compute_contract_id(manifest, component_title, public_funcs or all_funcs)
 
     if args.worker:
         @asynccontextmanager
@@ -406,7 +633,14 @@ def _run_autorouter_entrypoint() -> None:
             lifespan=worker_lifespan,
             dependencies=[Depends(verify_api_key)],
         )
-        scan_and_import_endpoints(component_dir, endpoints_config, start_funcs, app, component_root)
+        scan_and_import_endpoints(
+            component_dir,
+            endpoints_config,
+            start_funcs,
+            app,
+            component_root,
+            default_visibility=module_visibility,
+        )
 
         if args.worker_fd is not None:
             uvicorn.run(app, fd=args.worker_fd)
@@ -499,6 +733,7 @@ def _run_autorouter_entrypoint() -> None:
         schema["info"]["description"] = component_subtitle
         schema["info"]["x-contract-id"] = local_contract_id
         schema["info"]["x-module-slug"] = component_slug
+        schema["info"]["x-mvp-visibility"] = module_visibility
         schema["info"]["x-contract-path"] = str(manifest_path)
         schema["info"]["x-active-tier"] = active_t
         for ext_k, ext_v in manifest_x_extensions.items():
@@ -507,8 +742,14 @@ def _run_autorouter_entrypoint() -> None:
 
         filtered_paths = {}
         for path, path_item in schema.get("paths", {}).items():
-            if path.lstrip("/") in public_funcs:
-                filtered_paths[path] = path_item
+            ep_name = path.lstrip("/")
+            if ep_name in all_funcs and isinstance(path_item, dict):
+                copied_item = copy.deepcopy(path_item)
+                ep_vis = endpoint_visibilities.get(ep_name, module_visibility)
+                for method_op in copied_item.values():
+                    if isinstance(method_op, dict):
+                        method_op["x-mvp-visibility"] = ep_vis
+                filtered_paths[path] = copied_item
         schema["paths"] = filtered_paths
         if raw_src is not None:
             _contract_memo["key"] = cache_key
@@ -687,16 +928,23 @@ def _run_autorouter_entrypoint() -> None:
 
         return route_proxy
 
+    # Монтируем прокси для всех объявленных эндпоинтов модуля (включая private, защищенные X-API-Key),
+    # чтобы внутренние вызовы mvp.call() между микросервисами mesh работали и учитывались в KEDA /_sys/load.
     for ep_name, ep_cfg in endpoints_config.items():
-        if (ep_cfg.get("visibility", "public") if isinstance(ep_cfg, dict) else "public") == "public":
-            proxy_fn = make_proxy(ep_name, ep_cfg)
-            local_proxies[ep_name] = proxy_fn
-            app.post(f"/{ep_name}", name=ep_name, dependencies=[Depends(verify_api_key)])(proxy_fn)
-            app.post(
-                f"/{component_slug}/{ep_name}",
-                include_in_schema=False,
-                dependencies=[Depends(verify_api_key)],
-            )(proxy_fn)
+        is_pub = endpoint_visibilities.get(ep_name, module_visibility) == "public"
+        proxy_fn = make_proxy(ep_name, ep_cfg)
+        local_proxies[ep_name] = proxy_fn
+        app.post(
+            f"/{ep_name}",
+            name=ep_name,
+            include_in_schema=is_pub,
+            dependencies=[Depends(verify_api_key)],
+        )(proxy_fn)
+        app.post(
+            f"/{component_slug}/{ep_name}",
+            include_in_schema=False,
+            dependencies=[Depends(verify_api_key)],
+        )(proxy_fn)
 
     @app.get("/_sys/health", include_in_schema=False, dependencies=[Depends(verify_probe_auth)])
     async def sys_health():
@@ -705,6 +953,7 @@ def _run_autorouter_entrypoint() -> None:
             "component": component_title,
             "module": component_title,
             "module_slug": component_slug,
+            "visibility": module_visibility,
             "contract_id": local_contract_id,
             "instance_id": instance_id,
             "active_tier": state_box["active_tier"],
@@ -722,6 +971,7 @@ def _run_autorouter_entrypoint() -> None:
             "component": component_title,
             "module": component_title,
             "module_slug": component_slug,
+            "visibility": module_visibility,
             "contract_id": local_contract_id,
             "instance_id": instance_id,
             "active_tier": active_t,
@@ -745,6 +995,7 @@ def _run_autorouter_entrypoint() -> None:
                 "active_requests": total_module_active,
                 "local_active_requests": _current_inflight(),
                 "component": component_title,
+                "visibility": module_visibility,
                 "contract_id": local_contract_id,
                 "instance_url": instance_url,
                 "replica_count": len(sibling_loads),
@@ -834,11 +1085,22 @@ def _run_autorouter_entrypoint() -> None:
             await orchestrator_hook.on_instance_ready(lifecycle_meta, mesh.registry)
         return {"status": f"schema received for {tier}"}
 
-    @app.post("/contract", dependencies=[Depends(verify_api_key)])
+    @app.post("/contract", include_in_schema=(module_visibility == "public"), dependencies=[Depends(verify_api_key)])
     async def intro_manifest(response: Response, request: Request):
         await request.body()
         response.headers["X-Mesh-Version"] = MESH_PROTOCOL_VERSION
-        return build_local_contract()
+        full_local = build_local_contract()
+        is_internal_mesh = request.headers.get("x-mesh-version") == MESH_PROTOCOL_VERSION
+        if module_visibility == "private" or is_internal_mesh:
+            return full_local
+        pub_paths, pub_schemas = _extract_public_paths_and_schemas(full_local)
+        sanitized = copy.deepcopy(full_local)
+        sanitized["paths"] = pub_paths
+        if "components" in sanitized and isinstance(sanitized["components"], dict):
+            sanitized["components"]["schemas"] = pub_schemas
+        if "info" in sanitized and isinstance(sanitized["info"], dict):
+            sanitized["info"].pop("x-mvp-visibility", None)
+        return sanitized
 
     @app.post("/_gossip", include_in_schema=False, dependencies=[Depends(verify_api_key)])
     async def receive_gossip(payload: GossipPayload, request: Request):
@@ -852,12 +1114,12 @@ def _run_autorouter_entrypoint() -> None:
             "tombstones": {t_id: tb.model_dump() for t_id, tb in mesh.get_active_tombstones().items()},
         }
 
-    @app.post("/syslog", response_class=PlainTextResponse, dependencies=[Depends(verify_api_key)])
+    @app.post("/syslog", include_in_schema=(module_visibility == "public"), response_class=PlainTextResponse, dependencies=[Depends(verify_api_key)])
     def get_log():
         result = subprocess.run(["mvp", "log", instance_id], capture_output=True, text=True)
         return result.stdout
 
-    @app.post("/syslog-stream", dependencies=[Depends(verify_api_key)])
+    @app.post("/syslog-stream", include_in_schema=(module_visibility == "public"), dependencies=[Depends(verify_api_key)])
     def stream_log():
         process = subprocess.Popen(["mvp", "log", instance_id, "-f"], stdout=subprocess.PIPE)
 
@@ -874,88 +1136,37 @@ def _run_autorouter_entrypoint() -> None:
         return {i_id: state.model_dump() for i_id, state in mesh.registry.items()}
 
     @app.api_route("/openapi", methods=["GET", "POST"], dependencies=[Depends(verify_api_key)])
-    def get_global_openapi():
+    async def get_global_openapi(request: Request, include_private: bool = False):
         """
         Верхнеуровневый коалесцированный контракт для фронтенда и сервисов:
-        все реплики одного contract_id сливаются в одну запись модуля, а физические инстансы доступны в `instances[]`.
+        по умолчанию возвращает только публичные модули и эндпоинты;
+        при внутреннем запросе с заголовком X-Mesh-Version и include_private=true включает и приватные модули.
         """
         if instance_id in mesh.registry:
             mesh.registry[instance_id].active_requests = _current_inflight()
 
-        global_schema = {
-            "title": MANAGER_OPENAPI_TITLE,
-            "modules": [],
-            "components": {"schemas": {}},
-        }
-        grouped: Dict[str, Dict[str, Any]] = {}
+        want_private = bool(include_private) or (
+            request.headers.get("x-mvp-include-private", "").strip().lower() in ("1", "true", "yes")
+        )
+        if not want_private and request.method == "POST":
+            try:
+                raw_body = await request.body()
+                if raw_body:
+                    parsed_body = json.loads(raw_body)
+                    if isinstance(parsed_body, dict) and parsed_body.get("include_private") is True:
+                        want_private = True
+            except Exception:
+                pass
 
-        for i_id, state in mesh.registry.items():
-            if getattr(state, "status", "active") == "dead" or not state.contract:
-                continue
-
-            cid = _resolve_state_contract_id(state)
-            info = state.contract.get("info", {})
-            mod_slug = info.get("x-module-slug") or slugify_module_name(info.get("title", "Unknown Module"))
-            inst_load = _current_inflight() if i_id == instance_id else max(0, int(getattr(state, "active_requests", 0) or 0))
-            phys_url = (getattr(state, "instance_url", "") or state.base_url).rstrip("/")
-            svc_url = state.base_url.rstrip("/")
-
-            inst_descriptor = {
-                "instance_id": i_id,
-                "instance_url": phys_url,
-                "base_url": svc_url,
-                "active_requests": inst_load,
-                "heartbeat": state.heartbeat,
-                "active_tier": info.get("x-active-tier", DEFAULT_TIER),
-                "status": getattr(state, "status", "active"),
-            }
-
-            if cid not in grouped:
-                mod_extensions = {
-                    k: copy.deepcopy(v)
-                    for k, v in info.items()
-                    if isinstance(k, str) and k.startswith("x-")
-                }
-                grouped[cid] = {
-                    "instance_id": cid,
-                    "contract_id": cid,
-                    "module_slug": mod_slug,
-                    "title": info.get("title", "Unknown Module"),
-                    "subtitle": info.get("description", ""),
-                    "contract_path": info.get("x-contract-path", ""),
-                    "active_tier": info.get("x-active-tier", DEFAULT_TIER),
-                    "base_url": svc_url,
-                    "replica_count": 0,
-                    "active_requests": 0,
-                    "instances": [],
-                    "openapi_extensions": mod_extensions,
-                    "endpoints": copy.deepcopy(state.contract.get("paths", {})),
-                }
-                for ext_k, ext_v in mod_extensions.items():
-                    if ext_k not in grouped[cid]:
-                        grouped[cid][ext_k] = copy.deepcopy(ext_v)
-
-            entry = grouped[cid]
-            entry["instances"].append(inst_descriptor)
-            entry["replica_count"] = len(entry["instances"])
-            entry["active_requests"] += inst_load
-
-            for p_k, p_v in (state.contract.get("paths") or {}).items():
-                if p_k not in entry["endpoints"]:
-                    entry["endpoints"][p_k] = copy.deepcopy(p_v)
-
-            if entry["base_url"] == entry["instances"][0]["instance_url"] and len(entry["instances"]) > 1:
-                least_loaded = min(entry["instances"], key=lambda x: (x["active_requests"], x["instance_id"]))
-                entry["base_url"] = least_loaded["instance_url"]
-
-            for schema_name, schema_def in state.contract.get("components", {}).get("schemas", {}).items():
-                global_schema["components"]["schemas"][schema_name] = copy.deepcopy(schema_def)
-
-        for cid in sorted(grouped.keys(), key=lambda k: grouped[k]["title"]):
-            grouped[cid]["instances"].sort(key=lambda x: x["instance_id"])
-            global_schema["modules"].append(grouped[cid])
-
-        return global_schema
+        effective_include_private = want_private and (
+            request.headers.get("x-mesh-version") == MESH_PROTOCOL_VERSION
+        )
+        return build_coalesced_manager_openapi(
+            registry=mesh.registry,
+            local_instance_id=instance_id,
+            local_inflight=_current_inflight(),
+            include_private=effective_include_private,
+        )
 
     @app.api_route("/integration", methods=["GET", "POST"], dependencies=[Depends(verify_api_key)])
     def get_strict_openapi(request: Request):
@@ -973,6 +1184,7 @@ def _run_autorouter_entrypoint() -> None:
     def _collect_mesh_candidates(
         raw_path: str,
         requested_module: Optional[str],
+        allow_private: bool = False,
     ) -> List[Tuple[str, InstanceState, str, int]]:
         clean = raw_path.strip("/")
         if not clean:
@@ -990,7 +1202,9 @@ def _run_autorouter_entrypoint() -> None:
                 info = state.contract.get("info", {})
                 cid = _resolve_state_contract_id(state)
                 node_slug = info.get("x-module-slug") or slugify_module_name(info.get("title", ""))
-                if (node_slug == cand_slug or cid.lower() == cand_slug) and f"/{cand_ep}" in state.contract.get("paths", {}):
+                if (node_slug == cand_slug or cid.lower() == cand_slug) and _state_allows_endpoint(
+                    state, cand_ep, allow_private=allow_private
+                ):
                     load_v = _current_inflight() if i_id == instance_id else max(0, int(getattr(state, "active_requests", 0) or 0))
                     candidates.append((i_id, state, cand_ep, load_v))
             if candidates:
@@ -1005,7 +1219,7 @@ def _run_autorouter_entrypoint() -> None:
             node_slug = info.get("x-module-slug") or slugify_module_name(node_title)
             if req_mod_slug and req_mod_slug not in (node_slug, cid.lower()) and node_title.lower() != (requested_module or "").lower():
                 continue
-            if f"/{clean}" in state.contract.get("paths", {}):
+            if _state_allows_endpoint(state, clean, allow_private=allow_private):
                 load_v = _current_inflight() if i_id == instance_id else max(0, int(getattr(state, "active_requests", 0) or 0))
                 candidates.append((i_id, state, clean, load_v))
 
@@ -1017,7 +1231,8 @@ def _run_autorouter_entrypoint() -> None:
             raise HTTPException(status_code=404, detail="Not found")
 
         requested_module = request.headers.get(MODULE_HEADER_NAME)
-        candidates = _collect_mesh_candidates(path, requested_module=requested_module)
+        allow_private = request.headers.get("x-mesh-version") == MESH_PROTOCOL_VERSION
+        candidates = _collect_mesh_candidates(path, requested_module=requested_module, allow_private=allow_private)
         if not candidates:
             raise HTTPException(status_code=404, detail=f"Path /{path} not found in active mesh network")
 

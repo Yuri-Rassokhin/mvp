@@ -178,7 +178,14 @@ def _collect_operation_openapi_extra(ep_config: Any, func: Any, original_func: A
     return extra
 
 
-def scan_and_import_endpoints(component_dir: str, endpoints_config: dict, start_funcs: list, app: FastAPI, component_root: str):
+def scan_and_import_endpoints(
+    component_dir: str,
+    endpoints_config: dict,
+    start_funcs: list,
+    app: FastAPI,
+    component_root: str,
+    default_visibility: str = "public",
+):
     @app.middleware("http")
     async def _capture_headers_middleware(request: Request, call_next):
         hdr_map = {k.lower(): v for k, v in request.headers.items()}
@@ -257,7 +264,12 @@ def scan_and_import_endpoints(component_dir: str, endpoints_config: dict, start_
                 )(make_endpoint(func, response_model, name, original_func.__doc__))
 
                 activated_funcs.add(name)
-                vis_mode = ep_config.get("visibility", "public") if isinstance(ep_config, dict) else "public"
+                if str(default_visibility).strip().lower() == "private":
+                    vis_mode = "private"
+                elif isinstance(ep_config, dict):
+                    vis_mode = str(ep_config.get("visibility", default_visibility) or default_visibility).strip().lower()
+                else:
+                    vis_mode = default_visibility
                 print(f"INFO: Endpoint /{name} activated from {filepath} (visibility: {vis_mode})")
 
     missing_funcs = allowed_funcs - activated_funcs

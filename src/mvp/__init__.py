@@ -13,6 +13,7 @@ from .hooks import (
     slugify_module_name,
 )
 from .framework import (
+    acall,
     add,
     call,
     ls,
@@ -23,7 +24,7 @@ from .framework import (
     app,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "__version__",
@@ -39,6 +40,7 @@ __all__ = [
     "CompositeOrchestratorHook",
     "load_orchestrator_hook",
     "slugify_module_name",
+    "acall",
     "add",
     "call",
     "ls",
