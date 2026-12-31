@@ -66,6 +66,7 @@ FIXED_PORT: Optional[int] = (
     int(os.environ["MVP_PORT"]) if os.environ.get("MVP_PORT", "").strip().isdigit() else None
 )
 SINGLE_TIER: bool = _env_bool("MVP_SINGLE_TIER", False)
+DISABLE_MOCK_TIER: bool = _env_bool("MVP_DISABLE_MOCK_TIER", SINGLE_TIER)
 
 PORT_RANGE_START: int = int(os.environ.get("MVP_PORT_RANGE_START", "8500"))
 PORT_RANGE_END: int = int(os.environ.get("MVP_PORT_RANGE_END", "8999"))

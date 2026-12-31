@@ -8,3 +8,4 @@ src/server/__pycache__
 src/mvp/__pycache__/
 src/mvp_framework.egg-info/
 env.sh
+__pycache__/

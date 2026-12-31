@@ -39,6 +39,7 @@ from .config import (
     DEFAULT_DEV_BRANCH,
     DEFAULT_PROD_BRANCH,
     DEFAULT_TIER,
+    DISABLE_MOCK_TIER,
     FIXED_PORT,
     GATEWAY_BIND_HOST,
     GIT_REMOTE,
@@ -84,10 +85,43 @@ def get_repo_root(path: Path) -> Path:
             or (curr / "pyproject.toml").exists()
             or (curr / "src" / "config.py").exists()
             or (curr / "src" / "config.pyc").exists()
+            or (curr / "backend" / "config.py").exists()
+            or (curr / "backend" / "config.pyc").exists()
         ):
             return curr
         curr = curr.parent
     return path.parent.parent.parent.resolve()
+
+
+
+
+def _resolve_effective_request_tier(
+    requested_header: Optional[str],
+    active_tier: str,
+    *,
+    single_tier: bool,
+    disable_mock: bool,
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolves `(tier, rejection_error)`.
+    In production `single_tier=True` / `disable_mock=True` mode, strictly forbids `dev` and `mock` tiers.
+    """
+    if requested_header is None or not requested_header.strip():
+        eff = "prod" if single_tier else active_tier.lower()
+        if disable_mock and eff == "mock":
+            eff = "prod"
+        return eff, None
+
+    tier = requested_header.strip().lower()
+    if single_tier and tier == "dev":
+        return None, "Tier 'dev' is disabled when MVP_SINGLE_TIER=true."
+    if disable_mock and tier == "mock":
+        return None, "Tier 'mock' is disabled in production mode (MVP_SINGLE_TIER=true / MVP_DISABLE_MOCK_TIER=true)."
+    if tier not in ("prod", "dev", "mock"):
+        if disable_mock:
+            return None, f"Unsupported tier '{tier}' (mock fallback is disabled)."
+        return "mock", None
+    return tier, None
 
 
 def _normalize_visibility(raw_val: Any, default: str = "public") -> str:
@@ -689,10 +723,14 @@ def _run_autorouter_entrypoint() -> None:
         on_registry_change=_on_gossip_topology_change,
     )
 
-    workers: Dict[str, Dict[str, Any]] = {
-        "prod": {"process": None, "port": None, "active": False, "commit": "HEAD"},
-        "dev": {"process": None, "port": None, "active": False, "commit": "HEAD"},
-    }
+    workers: Dict[str, Dict[str, Any]] = (
+        {"prod": {"process": None, "port": None, "active": False, "commit": "HEAD"}}
+        if SINGLE_TIER
+        else {
+            "prod": {"process": None, "port": None, "active": False, "commit": "HEAD"},
+            "dev": {"process": None, "port": None, "active": False, "commit": "HEAD"},
+        }
+    )
     schema_cache: Dict[str, Optional[Dict[str, Any]]] = {"prod": None, "dev": None}
     local_proxies: Dict[str, Any] = {}
     proxy_client = httpx.AsyncClient()
@@ -825,9 +863,9 @@ def _run_autorouter_entrypoint() -> None:
             await orchestrator_hook.on_instance_draining(lifecycle_meta, load_tracker=load_tracker)
             await mesh.leave_network()
             await orchestrator_hook.on_instance_stopped(lifecycle_meta, registry=mesh.registry)
-            for t in ["prod", "dev"]:
-                if workers[t]["process"]:
-                    workers[t]["process"].terminate()
+            for t, w_info in workers.items():
+                if w_info.get("process"):
+                    w_info["process"].terminate()
             await proxy_client.aclose()
             cleanup_instance_resources(instance_id, component_dir)
             print(f"[{instance_id}] Shutting down Gateway...")
@@ -885,23 +923,31 @@ def _run_autorouter_entrypoint() -> None:
                 if instance_id in mesh.registry:
                     mesh.registry[instance_id].active_requests = load_tracker.in_flight_total
                 try:
-                    tier = request.headers.get("x-mvp-tier", state_box["active_tier"]).lower()
-                    if tier not in ["prod", "dev", "mock"]:
-                        tier = "mock"
+                    tier, tier_err = _resolve_effective_request_tier(
+                        request.headers.get("x-mvp-tier"),
+                        state_box["active_tier"],
+                        single_tier=SINGLE_TIER,
+                        disable_mock=DISABLE_MOCK_TIER,
+                    )
+                    if tier_err or tier is None:
+                        track_ctx.mark_error()
+                        return JSONResponse(status_code=400, content={"detail": tier_err or "Invalid tier"})
 
-                    async def fallback(err_msg):
+                    async def fallback(err_msg: str, http_status: int = 502):
+                        if DISABLE_MOCK_TIER:
+                            return JSONResponse(status_code=http_status, content={"detail": err_msg})
                         console.print(f"[yellow]WARN: [MOCK TIER] /{ep_name} fallback triggered for tier '{tier}': {err_msg}[/yellow]")
                         response.headers["X-MVP-Mock-Fallback"] = "true"
                         response.headers["X-MVP-Original-Error"] = str(err_msg)
                         return resolve_mock(ep_name, mock_cfg) if mock_cfg else {"error": err_msg}
 
                     if tier == "mock":
-                        return await fallback("Mock tier explicitly requested")
+                        return await fallback("Mock tier explicitly requested", http_status=400)
 
                     target_worker = workers.get(tier)
                     if not target_worker or not target_worker["port"] or not target_worker["active"]:
                         track_ctx.mark_error()
-                        return await fallback(f"Target tier '{tier}' is not active or currently updating")
+                        return await fallback(f"Target tier '{tier}' is not active or currently updating", http_status=503)
 
                     body = await request.body()
                     headers = {k: v for k, v in request.headers.items() if k.lower() not in ["host", "content-length"]}
@@ -916,12 +962,15 @@ def _run_autorouter_entrypoint() -> None:
                     )
                     if resp.status_code >= 500:
                         track_ctx.mark_error()
-                        if mock_cfg:
-                            return await fallback(f"{tier.upper()} worker returned HTTP {resp.status_code}")
+                        if mock_cfg and not DISABLE_MOCK_TIER:
+                            return await fallback(f"{tier.upper()} worker returned HTTP {resp.status_code}", http_status=resp.status_code)
                     return Response(content=resp.content, status_code=resp.status_code, headers=dict(resp.headers))
+                except httpx.TimeoutException as e:
+                    track_ctx.mark_error()
+                    return await fallback(f"Worker request timed out: {e}", http_status=504)
                 except Exception as e:
                     track_ctx.mark_error()
-                    return await fallback(str(e))
+                    return await fallback(str(e), http_status=502)
                 finally:
                     if instance_id in mesh.registry:
                         mesh.registry[instance_id].active_requests = load_tracker.in_flight_total
@@ -1025,7 +1074,11 @@ def _run_autorouter_entrypoint() -> None:
     @app.post("/_sys/switch", include_in_schema=False, dependencies=[Depends(verify_api_key)])
     async def sys_switch(request: Request):
         data = await request.json()
-        target = data.get("tier", DEFAULT_TIER).lower()
+        target = str(data.get("tier", DEFAULT_TIER)).strip().lower()
+        if SINGLE_TIER and target == "dev":
+            return JSONResponse(status_code=409, content={"detail": "Tier 'dev' is disabled when MVP_SINGLE_TIER=true."})
+        if DISABLE_MOCK_TIER and target == "mock":
+            return JSONResponse(status_code=409, content={"detail": "Tier 'mock' is disabled when MVP_SINGLE_TIER=true / MVP_DISABLE_MOCK_TIER=true."})
         if target in ["prod", "dev", "mock"]:
             state_box["active_tier"] = target
             lifecycle_meta.active_tier = target
@@ -1033,6 +1086,8 @@ def _run_autorouter_entrypoint() -> None:
 
     @app.post("/_sys/update_dev", include_in_schema=False, dependencies=[Depends(verify_api_key)])
     async def sys_update_dev():
+        if SINGLE_TIER or "dev" not in workers:
+            return JSONResponse(status_code=409, content={"detail": "Tier 'dev' is disabled when MVP_SINGLE_TIER=true."})
         workers["dev"]["active"] = False
         if workers["dev"]["process"]:
             workers["dev"]["process"].terminate()
