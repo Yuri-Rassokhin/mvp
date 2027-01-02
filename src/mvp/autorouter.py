@@ -256,6 +256,24 @@ def _extract_manifest_x_extensions(manifest_obj: Dict[str, Any]) -> Dict[str, An
     return ext
 
 
+def _extract_manifest_group(manifest_obj: Dict[str, Any]) -> Optional[str]:
+    """Extracts the optional module `group` string from a YAML manifest."""
+    if not isinstance(manifest_obj, dict):
+        return None
+    raw_group = manifest_obj.get("group")
+    if isinstance(raw_group, str) and raw_group.strip():
+        return raw_group.strip()
+    nested = manifest_obj.get("openapi_extensions")
+    if isinstance(nested, dict):
+        nested_group = nested.get("x-module-group")
+        if isinstance(nested_group, str) and nested_group.strip():
+            return nested_group.strip()
+    ext_group = manifest_obj.get("x-module-group")
+    if isinstance(ext_group, str) and ext_group.strip():
+        return ext_group.strip()
+    return None
+
+
 def _rewrite_schema_refs(obj: Any, rename_map: Dict[str, str]) -> Any:
     if isinstance(obj, dict):
         out = {}
@@ -414,6 +432,9 @@ def build_deduplicated_integration_openapi(
                 op["x-mvp-module"] = mod_title
                 op["x-mvp-module-slug"] = mod_slug
                 op["x-contract-id"] = cid
+                raw_mod_group = mod_info.get("x-module-group") or mod_info.get("group")
+                if isinstance(raw_mod_group, str) and raw_mod_group.strip():
+                    op["x-mvp-module-group"] = raw_mod_group.strip()
                 if mod_server_url:
                     op["servers"] = [{"url": mod_server_url, "description": f"{mod_title} Service"}]
 
@@ -477,15 +498,20 @@ def build_coalesced_manager_openapi(
         }
 
         if cid not in grouped:
+            raw_mod_group = info.get("x-module-group") or info.get("group")
+            mod_group = raw_mod_group.strip() if isinstance(raw_mod_group, str) and raw_mod_group.strip() else None
             mod_extensions = {
                 k: copy.deepcopy(v)
                 for k, v in info.items()
                 if isinstance(k, str) and k.startswith("x-") and (include_private or k != "x-mvp-visibility")
             }
+            if mod_group and "x-module-group" not in mod_extensions:
+                mod_extensions["x-module-group"] = mod_group
             grouped[cid] = {
                 "instance_id": cid,
                 "contract_id": cid,
                 "module_slug": mod_slug,
+                "group": mod_group,
                 "visibility": mod_vis,
                 "title": info.get("title", "Unknown Module"),
                 "subtitle": info.get("description", ""),
@@ -590,6 +616,7 @@ def _run_autorouter_entrypoint() -> None:
     component_slug = manifest.get("slug") or slugify_module_name(component_title)
     component_subtitle = manifest.get("subtitle", manifest.get("description", ""))
     module_visibility = _normalize_visibility(manifest.get("visibility"), default="public")
+    module_group = _extract_manifest_group(manifest)
     manifest_x_extensions = _extract_manifest_x_extensions(manifest)
     start_funcs = manifest.get("start", [])
 
@@ -776,6 +803,8 @@ def _run_autorouter_entrypoint() -> None:
         schema["info"]["x-active-tier"] = active_t
         for ext_k, ext_v in manifest_x_extensions.items():
             schema["info"][ext_k] = copy.deepcopy(ext_v)
+        if module_group:
+            schema["info"]["x-module-group"] = module_group
         schema["info"].pop("version", None)
 
         filtered_paths = {}
